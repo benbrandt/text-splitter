@@ -24,18 +24,36 @@ pub(super) struct SentenceProbe {
 }
 
 impl SentenceProbe {
+    #[cfg(test)]
     pub(super) fn first<'text>(&mut self, text: &'text str, offset: usize) -> Option<&'text str> {
+        self.first_within(text, offset, usize::MAX)
+            .map(|(sentence, _)| sentence)
+    }
+
+    /// First sentence of `text[offset..]`. On a miss, segment at most about
+    /// `window` bytes: a run without a sentence boundary (such as a long run of
+    /// punctuation) would otherwise be segmented to its end for every chunk.
+    /// Returns `true` with a prefix of the first sentence when the sentence
+    /// reaches the window. A prefix is not cached.
+    pub(super) fn first_within<'text>(
+        &mut self,
+        text: &'text str,
+        offset: usize,
+        window: usize,
+    ) -> Option<(&'text str, bool)> {
         let suffix = &text[offset..];
         if self.range.contains(&offset)
             && can_drop_sentence_prefix(&text[self.range.start..offset], suffix.chars().next()?)
         {
             // Only the newly discarded prefix needs checking on the next probe.
             self.range.start = offset;
-            return Some(&text[self.range.clone()]);
+            return Some((&text[self.range.clone()], false));
         }
-        let (_, sentence) = FallbackLevel::Sentence.sections(suffix).next()?;
-        self.range = offset..offset + sentence.len();
-        Some(sentence)
+        let (sentence, truncated) = FallbackLevel::Sentence.first_section_within(suffix, window)?;
+        if !truncated {
+            self.range = offset..offset + sentence.len();
+        }
+        Some((sentence, truncated))
     }
 }
 
@@ -50,12 +68,30 @@ impl WordProbe {
     /// breaks takes time proportional to the run, so a later offset inside the
     /// same run reuses the previous result. On a miss, peek into the caller's
     /// iterator so it can continue with the same ICU segmentation pass.
+    #[cfg(test)]
     pub(super) fn first<'text>(
         &mut self,
         text: &'text str,
         offset: usize,
         words: &mut Peekable<impl Iterator<Item = (usize, &'text str)>>,
     ) -> Option<&'text str> {
+        self.first_within(text, offset, words, usize::MAX)
+            .map(|(word, _)| word)
+    }
+
+    /// Like [`Self::first`], but a miss segments at most about `window` bytes
+    /// before peeking. The ASCII reuse above does not cover a long run of
+    /// other letters (accented Latin, Cyrillic), which ICU would otherwise
+    /// segment to its end for every chunk. Returns `true` with a prefix of the
+    /// first word when the word reaches the window; the caller's iterator is
+    /// then left untouched and nothing is cached.
+    pub(super) fn first_within<'text>(
+        &mut self,
+        text: &'text str,
+        offset: usize,
+        words: &mut Peekable<impl Iterator<Item = (usize, &'text str)>>,
+        window: usize,
+    ) -> Option<(&'text str, bool)> {
         let suffix = &text[offset..];
         // Dropping ASCII letters/digits before another one cannot change the word's end.
         // For other restarts, including on or across a non-ASCII scalar, ask ICU again.
@@ -67,11 +103,16 @@ impl WordProbe {
         {
             // Only the newly discarded prefix needs checking on the next probe.
             self.range.start = offset;
-            return Some(&text[self.range.clone()]);
+            return Some((&text[self.range.clone()], false));
+        }
+        if window < suffix.len() {
+            if let Some((word, true)) = FallbackLevel::Word.first_section_within(suffix, window) {
+                return Some((word, true));
+            }
         }
         let &(_, word) = words.peek()?;
         self.range = offset..offset + word.len();
-        Some(word)
+        Some((word, false))
     }
 }
 
@@ -127,6 +168,38 @@ impl FallbackLevel {
         }
     }
 
+    /// The first section of `text`, segmenting at most about `window` bytes.
+    ///
+    /// Returns `false` with the exact first section, or `true` with a prefix
+    /// of it when the section may reach past the window. Cutting the text can
+    /// only add boundaries (the rules that suppress a break look ahead), so the
+    /// first boundary in the cut text is at or before the real one.
+    pub fn first_section_within(self, text: &str, window: usize) -> Option<(&str, bool)> {
+        if window >= text.len() {
+            return self
+                .sections(text)
+                .next()
+                .map(|(_, section)| (section, false));
+        }
+
+        let mut end = window.max(1);
+        while !text.is_char_boundary(end) {
+            end += 1;
+        }
+
+        match self.sections(&text[..end]).next() {
+            // A boundary near the cut may disappear with more context.
+            Some((_, section)) if section.len() >= end / 2 => Some((section, true)),
+            // A boundary well before the cut: confirm it on the whole text,
+            // which only has to segment up to it.
+            Some((_, section)) if section.len() < end => self
+                .sections(text)
+                .next()
+                .map(|(_, section)| (section, false)),
+            _ => Some((&text[..end], true)),
+        }
+    }
+
     #[auto_enum(Iterator)]
     pub fn sections(self, text: &str) -> impl Iterator<Item = (usize, &str)> {
         match self {
@@ -154,6 +227,8 @@ impl FallbackLevel {
 
 #[cfg(test)]
 mod tests {
+    use strum::IntoEnumIterator;
+
     use super::*;
 
     #[test]
@@ -246,6 +321,107 @@ mod tests {
                         .map(|end| &suffix[..end]);
                     assert_eq!(probe.first(text, at), expected, "{text:?}: {from} → {at}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn a_section_found_within_a_window_is_a_prefix_of_the_whole_section() {
+        let texts = [
+            "Short sentence one. Another sentence follows here. And a third.",
+            "U.S. Senate. Rep. Smith said: \"Yes.\" then left. Next one here.",
+            "東京都は日本の首都である。人口は約千四百万人だ！多くの企業がある？",
+            "&,&,&,&,&,&,&,&,&,&,&,&,&,&,&,&,&,&,&,&,&,&,&,&,&,&,&,&,&,&,&,&,",
+        ];
+        for text in texts {
+            for level in FallbackLevel::iter() {
+                let (_, expected) = level.sections(text).next().unwrap();
+                for window in [
+                    1,
+                    5,
+                    18,
+                    19,
+                    20,
+                    40,
+                    text.len() - 1,
+                    text.len(),
+                    text.len() + 10,
+                ] {
+                    let (section, truncated) = level.first_section_within(text, window).unwrap();
+                    assert!(expected.starts_with(section), "{level:?} {window} {text:?}");
+                    if !truncated {
+                        assert_eq!(section, expected, "{level:?} {window} {text:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_section_within_a_window_handles_long_runs_and_char_boundaries() {
+        let text = "https://example.com/a 2026-01-01T00:00:00+02:00   ".repeat(2_000);
+        let (section, truncated) = FallbackLevel::Sentence
+            .first_section_within(&text, 1_000)
+            .unwrap();
+        assert!(truncated);
+        assert!(section.len() <= 1_000);
+
+        let unicode = "é".repeat(1_000);
+        for window in 1..10 {
+            for level in [FallbackLevel::Word, FallbackLevel::Sentence] {
+                let (section, truncated) = level.first_section_within(&unicode, window).unwrap();
+                assert!(truncated);
+                assert!(unicode.is_char_boundary(section.len()));
+                assert!(section.len() <= window + 1);
+            }
+        }
+    }
+
+    #[test]
+    fn a_probe_miss_on_a_long_run_stops_at_the_window_and_caches_nothing() {
+        // A run of punctuation has no sentence boundary and no reusable prefix.
+        let ampersands = "&,".repeat(50_000);
+        let mut sentences = SentenceProbe::default();
+        let (section, truncated) = sentences.first_within(&ampersands, 0, 1_024).unwrap();
+        assert!(truncated);
+        assert!(section.len() <= 1_024);
+        assert!(sentences.range.is_empty());
+
+        // A run of non-ASCII letters is one word the ASCII reuse does not cover.
+        let cyrillic = "жизнь".repeat(20_000);
+        let mut words_probe = WordProbe::default();
+        let mut words = FallbackLevel::Word.sections(&cyrillic).peekable();
+        let (section, truncated) = words_probe
+            .first_within(&cyrillic, 0, &mut words, 1_024)
+            .unwrap();
+        assert!(truncated);
+        assert!(section.len() <= 1_024 + 1);
+        assert!(words_probe.range.is_empty());
+    }
+
+    #[test]
+    fn a_probe_within_a_window_matches_fresh_icu_when_the_section_ends_inside_it() {
+        let text = "Hello world. Ünïcödé wörds here! 東京都は日本の首都である。Next.";
+        let offsets = text.char_indices().map(|(i, _)| i).collect::<Vec<_>>();
+        for &at in &offsets {
+            let suffix = &text[at..];
+            let mut sentences = SentenceProbe::default();
+            if let Some((sentence, false)) = sentences.first_within(text, at, 64) {
+                let expected = SENTENCE_SEGMENTER
+                    .segment_str(suffix)
+                    .nth(1)
+                    .map(|end| &suffix[..end]);
+                assert_eq!(Some(sentence), expected, "sentence at {at}");
+            }
+
+            let mut words_probe = WordProbe::default();
+            let mut words = FallbackLevel::Word.sections(suffix).peekable();
+            if let Some((word, false)) = words_probe.first_within(text, at, &mut words, 64) {
+                let expected = WORD_SEGMENTER
+                    .segment_str(suffix)
+                    .nth(1)
+                    .map(|end| &suffix[..end]);
+                assert_eq!(Some(word), expected, "word at {at}");
             }
         }
     }
