@@ -17,7 +17,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
         with:
           toolchain: stable
-      - uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6
         with:
           tool: cargo-audit
       # Let the job report the result without a separate Checks API request.
