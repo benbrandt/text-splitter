@@ -329,9 +329,14 @@ where
         let trim = if *trim_enabled { trim } else { Trim::None };
         #[cfg(any(feature = "markdown", feature = "code"))]
         let trim = trim.for_text(text);
+        let mut chunk_sizer = MemoizedChunkSizer::new(sizer);
+        #[cfg(any(feature = "markdown", feature = "code"))]
+        if matches!(trim, Trim::PreserveIndentation) {
+            chunk_sizer.index_newlines(text);
+        }
         Self {
             capacity: *capacity,
-            chunk_sizer: MemoizedChunkSizer::new(sizer),
+            chunk_sizer,
             chunk_stats: ChunkStats::new(),
             cursor: 0,
             next_sections: Vec::new(),
