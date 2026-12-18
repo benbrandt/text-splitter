@@ -461,6 +461,41 @@ where
     /// A short section failed the actual size check. Measure even byte-short
     /// candidates for the rest of this document instead of guessing again.
     measure_short_sections: bool,
+    /// The line breaks of the document, for [`Trim::PreserveIndentation`].
+    newlines: Option<NewlineIndex>,
+}
+
+/// The byte offsets of the `\n` and `\r` bytes of one document. A trim that
+/// preserves indentation asks whether a candidate has a line break inside it.
+/// Scanning each candidate costs time that grows with its length, and a long
+/// line is in many candidates.
+#[derive(Debug)]
+struct NewlineIndex {
+    base: usize,
+    len: usize,
+    offsets: Vec<usize>,
+}
+
+impl NewlineIndex {
+    fn new(text: &str) -> Self {
+        Self {
+            base: text.as_ptr() as usize,
+            len: text.len(),
+            offsets: memchr::memchr2_iter(b'\n', b'\r', text.as_bytes()).collect(),
+        }
+    }
+
+    /// The offset of `chunk` in the document, if it is a slice of it.
+    fn offset_of(&self, chunk: &str) -> Option<usize> {
+        let at = (chunk.as_ptr() as usize).checked_sub(self.base)?;
+        (at.checked_add(chunk.len())? <= self.len).then_some(at)
+    }
+
+    /// Whether a line break lies in `start..end` of the document.
+    fn any_in(&self, start: usize, end: usize) -> bool {
+        let first = self.offsets.partition_point(|&offset| offset < start);
+        self.offsets.get(first).is_some_and(|&offset| offset < end)
+    }
 }
 
 impl<'sizer, Sizer> MemoizedChunkSizer<'sizer, Sizer>
@@ -473,7 +508,30 @@ where
             size_cache: AHashMap::new(),
             sizer,
             measure_short_sections: false,
+            newlines: None,
         }
+    }
+
+    /// Index the line breaks of the document that the chunks come from, so a
+    /// trim that preserves indentation does not scan each candidate.
+    pub(crate) fn index_newlines(&mut self, text: &str) {
+        self.newlines = Some(NewlineIndex::new(text));
+    }
+
+    fn trim<'a>(&self, trim: Trim, offset: usize, chunk: &'a str) -> (usize, &'a str) {
+        #[cfg(any(feature = "markdown", feature = "code"))]
+        if let (Trim::PreserveIndentation, Some(newlines)) = (trim, &self.newlines) {
+            if let Some(at) = newlines.offset_of(chunk) {
+                let start = chunk.len() - chunk.trim_start().len();
+                let end = chunk.trim_end().len();
+                return trim.trim_knowing_interior_newline(
+                    offset,
+                    chunk,
+                    start < end && newlines.any_in(at + start, at + end),
+                );
+            }
+        }
+        trim.trim(offset, chunk)
     }
 
     pub(crate) fn require_measured_levels(&mut self) {
@@ -488,7 +546,7 @@ where
         chunk: &str,
         trim: Trim,
     ) -> Result<usize, Sizer::Error> {
-        let (offset, chunk) = trim.trim(offset, chunk);
+        let (offset, chunk) = self.trim(trim, offset, chunk);
         match self.size_cache.entry(offset..(offset + chunk.len())) {
             std::collections::hash_map::Entry::Occupied(entry) => Ok(*entry.get()),
             std::collections::hash_map::Entry::Vacant(entry) => {
@@ -1010,5 +1068,28 @@ mod tests {
         let sizer = Rc::new(Characters);
         let config = ChunkConfig::new(1).with_sizer(sizer);
         config.sizer().size("chunk");
+    }
+
+    /// The line break index gives the same trim as scanning each chunk.
+    #[cfg(any(feature = "markdown", feature = "code"))]
+    #[test]
+    fn indexed_trim_matches_the_scanning_trim() {
+        let text = "  a\n\n  b c  \r\n\td\u{a0} e\u{2028}f \n\n\n g  h\r  ";
+        let sizer = Characters;
+        let mut memoized = MemoizedChunkSizer::new(&sizer);
+        memoized.index_newlines(text);
+        let ends: Vec<usize> = (0..=text.len())
+            .filter(|&at| text.is_char_boundary(at))
+            .collect();
+        for (i, &start) in ends.iter().enumerate() {
+            for &end in &ends[i..] {
+                let chunk = &text[start..end];
+                assert_eq!(
+                    memoized.trim(Trim::PreserveIndentation, start, chunk),
+                    Trim::PreserveIndentation.trim(start, chunk),
+                    "{chunk:?}"
+                );
+            }
+        }
     }
 }

@@ -48,8 +48,26 @@ impl Trim {
             }
             #[cfg(any(feature = "markdown", feature = "code"))]
             Self::PreserveIndentation => {
+                self.trim_knowing_interior_newline(offset, chunk, has_interior_newline(chunk))
+            }
+            Self::None => (offset, chunk),
+        }
+    }
+
+    /// Like [`Self::trim`], when the caller knows whether the trimmed chunk
+    /// has a line break inside it.
+    pub(crate) fn trim_knowing_interior_newline(
+        self,
+        offset: usize,
+        chunk: &str,
+        interior_newline: bool,
+    ) -> (usize, &str) {
+        match self {
+            Self::All => self.trim(offset, chunk),
+            #[cfg(any(feature = "markdown", feature = "code"))]
+            Self::PreserveIndentation => {
                 // Preserve indentation if we have newlines inside the element
-                if has_interior_newline(chunk) {
+                if interior_newline {
                     let diff = chunk.len() - chunk.trim_start_matches(NEWLINES).len();
                     (offset + diff, chunk.trim_start_matches(NEWLINES).trim_end())
                 } else {
