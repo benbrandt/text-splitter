@@ -38,7 +38,7 @@ impl ChunkSizer for Tokenizer {
     fn size(&self, chunk: &str) -> usize {
         let encoding = self
             .encode_fast(chunk, false)
-            .expect("Unable to tokenize the following string {chunk}");
+            .unwrap_or_else(|e| panic!("Unable to tokenize the following string {chunk:?}: {e}"));
 
         num_tokens_with_overflow(&encoding)
     }
@@ -143,6 +143,23 @@ mod tests {
         encoding.set_overflowing(vec![overflow]);
         encoding.pad(8, 0, 0, "[PAD]", tokenizers::PaddingDirection::Right);
         assert_eq!(num_tokens_with_overflow(&encoding), 3);
+    }
+
+    #[test]
+    #[should_panic(expected = "Unable to tokenize the following string \"known unknown\"")]
+    fn panic_message_includes_the_chunk() {
+        use tokenizers::{
+            models::wordlevel::WordLevel, pre_tokenizers::whitespace::WhitespaceSplit,
+        };
+        // Without "[UNK]" in the vocab, encoding an unknown word fails.
+        let model = WordLevel::builder()
+            .vocab([("known".into(), 0)].into_iter().collect())
+            .unk_token("[UNK]".into())
+            .build()
+            .unwrap();
+        let mut tokenizer = Tokenizer::new(model);
+        tokenizer.with_pre_tokenizer(Some(WhitespaceSplit));
+        tokenizer.size("known unknown");
     }
 
     #[test]
