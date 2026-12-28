@@ -272,6 +272,22 @@ where
     }
 }
 
+/// Byte offsets after `start`, about `step` bytes apart, that do not cut a character.
+fn char_boundaries_every(
+    text: &str,
+    start: usize,
+    step: usize,
+) -> impl Iterator<Item = usize> + '_ {
+    (1..)
+        .map_while(move |count: usize| start.checked_add(step.checked_mul(count)?))
+        .take_while(|offset| *offset <= text.len())
+        .map(|offset| {
+            (offset..=text.len())
+                .find(|&end| text.is_char_boundary(end))
+                .unwrap_or(text.len())
+        })
+}
+
 /// Returns chunks of text with their byte offsets as an iterator.
 #[derive(Debug)]
 struct TextChunks<'text, 'sizer, Sizer, Level>
@@ -512,6 +528,8 @@ where
 
         let remaining_text = self.text.get(self.cursor..).unwrap();
         let mut lower_level = None;
+        let fixed_capacity = self.capacity.desired == self.capacity.max;
+        let step = self.capacity.max.max(1);
 
         let (semantic_level, mut max_offset) = self.chunk_sizer.find_correct_level(
             self.cursor,
@@ -534,7 +552,21 @@ where
                 }),
             |lower_level, chunk_end| {
                 lower_level.map_or_else(
-                    || Either::Left(std::iter::empty()),
+                    // The lowest semantic level has no lower level to probe with.
+                    // At a fixed capacity, probe at plain byte steps, so a long
+                    // section is not sized whole for every chunk. Ranged
+                    // capacities still size the whole section.
+                    || {
+                        Either::Left(
+                            fixed_capacity
+                                .then(|| {
+                                    char_boundaries_every(self.text, self.cursor, step)
+                                        .take_while(move |end| *end <= chunk_end)
+                                })
+                                .into_iter()
+                                .flatten(),
+                        )
+                    },
                     |lower_level| {
                         Either::Right(
                             self.semantic_split
