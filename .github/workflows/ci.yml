@@ -85,7 +85,7 @@ jobs:
         env:
           PYO3_PYTHON: ${{ steps.python.outputs.python-path }}
       - name: Upload to codecov.io
-        uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5
+        uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32
         with:
           token: ${{ secrets.CODECOV_TOKEN }}
           fail_ci_if_error: true
