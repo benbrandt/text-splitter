@@ -8,7 +8,7 @@ use std::{iter::once, ops::Range};
 
 use either::Either;
 use itertools::Itertools;
-use pulldown_cmark::{Event, Options, Parser, Tag};
+use pulldown_cmark::{Event, LinkType, Options, Parser, Tag};
 
 use crate::{
     splitter::{SemanticLevel, Splitter},
@@ -16,7 +16,7 @@ use crate::{
     ChunkConfig, ChunkSizer, TryChunkSizer,
 };
 
-use super::ChunkCharIndex;
+use super::{ChunkCharIndex, TextChunks};
 
 /// Markdown splitter. Recursively splits chunks into the largest
 /// semantic units that fit within the chunk size. Also will
@@ -29,6 +29,8 @@ where
 {
     /// Method of determining chunk sizes.
     chunk_config: ChunkConfig<Sizer>,
+    /// Omit inline images with base64 data URLs before sizing.
+    skip_base64_images: bool,
 }
 
 impl<Sizer> MarkdownSplitter<Sizer>
@@ -47,7 +49,30 @@ where
     pub fn new(chunk_config: impl Into<ChunkConfig<Sizer>>) -> Self {
         Self {
             chunk_config: chunk_config.into(),
+            skip_base64_images: false,
         }
+    }
+
+    /// Skip inline Markdown images with a `data:image/…;base64,` URL.
+    ///
+    /// By default, images are included. When enabled, the entire image (including
+    /// its alt text and title) is omitted before sizing. Chunks and overlap stop
+    /// at each image so every chunk remains a slice of the original text with
+    /// its original byte and character offsets. Reference images, links, and
+    /// code samples are unaffected.
+    ///
+    /// ```
+    /// use text_splitter::MarkdownSplitter;
+    ///
+    /// let text = "Before ![chart](data:image/png;base64,QUJD) after";
+    /// let splitter = MarkdownSplitter::new(512).with_skip_base64_images(true);
+    /// let chunks = splitter.chunk_indices(text).collect::<Vec<_>>();
+    /// assert_eq!(chunks, [(0, "Before"), (text.find("after").unwrap(), "after")]);
+    /// ```
+    #[must_use]
+    pub fn with_skip_base64_images(mut self, skip: bool) -> Self {
+        self.skip_base64_images = skip;
+        self
     }
 }
 
@@ -185,9 +210,90 @@ where
     }
 
     fn parse(&self, text: &str) -> Vec<(Self::Level, Range<usize>)> {
+        self.parse_markdown(text, &mut Vec::new())
+    }
+
+    fn try_chunk_indices<'splitter, 'text: 'splitter>(
+        &'splitter self,
+        text: &'text str,
+    ) -> impl Iterator<Item = Result<(usize, &'text str), Sizer::Error>> + 'splitter
+    where
+        Sizer: 'splitter,
+    {
+        let mut skipped = Vec::new();
+        let offsets = self.parse_markdown(text, &mut skipped);
+        if skipped.is_empty() {
+            return Either::Left(TextChunks::new(
+                &self.chunk_config,
+                text,
+                offsets,
+                Self::TRIM,
+            ));
+        }
+
+        // Split each contiguous slice independently. Keep the original parse so
+        // containers and references are resolved in the context of the document.
+        let mut start = 0;
+        let mut offsets = offsets.into_iter().peekable();
+        let chunks = skipped
+            .into_iter()
+            .chain(once(text.len()..text.len()))
+            .filter_map(move |image| {
+                if image.start < start {
+                    return None; // Nested image in an already omitted alt text.
+                }
+                let section = start..image.start;
+                start = image.end;
+                (!section.is_empty()).then_some(section)
+            })
+            .flat_map(move |section| {
+                let base = section.start;
+                let ranges = offsets
+                    .peeking_take_while(|(_, r)| r.start < section.end)
+                    .filter(|(_, r)| r.start >= base)
+                    .map(|(level, r)| (level, r.start - base..r.end.min(section.end) - base))
+                    .collect();
+                TextChunks::new(&self.chunk_config, &text[section], ranges, Self::TRIM)
+                    .map(move |result| result.map(|(i, chunk)| (base + i, chunk)))
+            })
+            .take_while_inclusive(Result::is_ok);
+        Either::Right(chunks)
+    }
+}
+
+fn is_base64_image(url: &str) -> bool {
+    let Some((header, _)) = url.split_once(',') else {
+        return false;
+    };
+    let Some((media_type, encoding)) = header.rsplit_once(';') else {
+        return false;
+    };
+    let Some((kind, subtype)) = media_type.split_once('/') else {
+        return false;
+    };
+    kind.eq_ignore_ascii_case("data:image")
+        && !subtype.is_empty()
+        && !subtype.starts_with(';')
+        && encoding.eq_ignore_ascii_case("base64")
+}
+
+impl<Sizer: TryChunkSizer> MarkdownSplitter<Sizer> {
+    fn parse_markdown(
+        &self,
+        text: &str,
+        skipped: &mut Vec<Range<usize>>,
+    ) -> Vec<(Element, Range<usize>)> {
         Parser::new_ext(text, Options::all())
             .into_offset_iter()
             .filter_map(|(event, range)| match event {
+                Event::Start(Tag::Image {
+                    link_type: LinkType::Inline,
+                    dest_url,
+                    ..
+                }) if self.skip_base64_images && is_base64_image(&dest_url) => {
+                    skipped.push(range);
+                    None
+                }
                 Event::Start(
                     Tag::Emphasis
                     | Tag::Strong
