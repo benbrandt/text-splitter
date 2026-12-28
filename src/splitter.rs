@@ -25,6 +25,11 @@ pub use code::{CodeSplitter, CodeSplitterError};
 pub use markdown::MarkdownSplitter;
 pub use text::TextSplitter;
 
+/// At a fixed capacity, the first fallback sections are first sought within
+/// this many bytes per unit of capacity (and at least `MIN_FALLBACK_WINDOW`).
+const FALLBACK_WINDOW_FACTOR: usize = 8;
+const MIN_FALLBACK_WINDOW: usize = 1024;
+
 fn unwrap_infallible<T>(result: Result<T, Infallible>) -> T {
     match result {
         Ok(value) => value,
@@ -565,26 +570,90 @@ where
                 }
                 Either::Right(level.sections(remaining_text))
             };
+            // At a fixed capacity, a fallback level whose first section runs past
+            // the window is judged on the prefix inside it, so a long run without
+            // a sentence, word or grapheme cluster boundary is not segmented to
+            // its end for every chunk. A prefix is only a lower bound of its
+            // section: the window grows until every prefix is over capacity or
+            // its section ends inside the window. Ranged capacities keep the
+            // whole-section decision, because token counts can shrink as a prefix
+            // grows.
+            let mut window = if self.capacity.desired == self.capacity.max {
+                self.capacity
+                    .max
+                    .saturating_mul(FALLBACK_WINDOW_FACTOR)
+                    .max(MIN_FALLBACK_WINDOW)
+            } else {
+                usize::MAX
+            };
+            let first_sections = loop {
+                let first_sections = FallbackLevel::iter()
+                    .filter_map(|level| {
+                        let (first, truncated) = match level {
+                            FallbackLevel::Sentence => {
+                                self.sentence_probe
+                                    .first_within(self.text, self.cursor, window)?
+                            }
+                            FallbackLevel::Word => {
+                                let mut words = level.sections(remaining_text).peekable();
+                                let (first, truncated) = self.word_probe.first_within(
+                                    self.text,
+                                    self.cursor,
+                                    &mut words,
+                                    window,
+                                )?;
+                                if !truncated {
+                                    // On a miss, skip the buffered first word. On a cache hit,
+                                    // ICU won't be asked for any boundaries unless we need a second word.
+                                    probed_words.set(Some(once((0, first)).chain(words.skip(1))));
+                                }
+                                (first, truncated)
+                            }
+                            // A letter with thousands of combining marks, or a long
+                            // run of Hangul jamo, is one grapheme cluster.
+                            FallbackLevel::GraphemeCluster => {
+                                level.first_section_within(remaining_text, window)?
+                            }
+                            FallbackLevel::Char => {
+                                (level.sections(remaining_text).next()?.1, false)
+                            }
+                        };
+                        Some((level, first, truncated))
+                    })
+                    .collect::<Vec<_>>();
+
+                let mut prefix_fits = false;
+                for &(_, first, truncated) in &first_sections {
+                    if truncated {
+                        let size = self.chunk_sizer.chunk_size(self.cursor, first, self.trim)?;
+                        if !self.capacity.fits(size).is_gt() {
+                            prefix_fits = true;
+                            break;
+                        }
+                    }
+                }
+                if !prefix_fits {
+                    break first_sections;
+                }
+                window = window.saturating_mul(2);
+            };
+            let prefix_ends = first_sections
+                .iter()
+                .filter(|&&(_, _, truncated)| truncated)
+                .map(|&(_, first, _)| self.cursor + first.len())
+                .collect::<Vec<_>>();
             let (semantic_level, fallback_max_offset) = self.chunk_sizer.find_correct_level(
                 self.cursor,
                 &self.capacity,
-                FallbackLevel::iter().filter_map(|level| {
-                    let first = match level {
-                        FallbackLevel::Sentence => {
-                            self.sentence_probe.first(self.text, self.cursor)
-                        }
-                        FallbackLevel::Word => {
-                            let mut words = level.sections(remaining_text).peekable();
-                            let first =
-                                self.word_probe.first(self.text, self.cursor, &mut words)?;
-                            // On a miss, skip the buffered first word. On a cache hit,
-                            // ICU won't be asked for any boundaries unless we need a second word.
-                            probed_words.set(Some(once((0, first)).chain(words.skip(1))));
-                            Some(first)
-                        }
-                        _ => level.sections(remaining_text).next().map(|(_, s)| s),
+                // A prefix is already sized and over capacity. Probing it with the
+                // lower level's boundaries would segment the long run to its end.
+                first_sections.into_iter().map(|(level, first, truncated)| {
+                    let lower_level = if truncated {
+                        None
+                    } else {
+                        level.boundary_level_for_probe()
                     };
-                    first.map(|s| (level, s, level.boundary_level_for_probe()))
+                    (level, first, lower_level)
                 }),
                 |lower_level, chunk_end| {
                     // If sizing never asks for a boundary, leave the words for output.
@@ -596,6 +665,13 @@ where
                 },
                 self.trim,
             )?;
+            // The level that did not fit bounds the search at its section's end.
+            // A prefix ends at the window, not at its section's end, which lies
+            // further on, so it leaves the search open as the whole section would.
+            // Bounding it at the prefix shortens the candidates, and with a token
+            // sizer that can move the end the search finds.
+            let fallback_max_offset =
+                fallback_max_offset.filter(|offset| !prefix_ends.contains(offset));
 
             max_offset = match (fallback_max_offset, max_offset) {
                 (Some(fallback), Some(max)) => Some(fallback.min(max)),
