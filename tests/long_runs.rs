@@ -91,11 +91,7 @@ fn long_runs_split_into_full_chunks_with_markdown_splitter() {
 fn a_fitting_prefix_never_lets_a_longer_section_exceed_the_capacity() {
     let tokenizer = tiktoken_rs::cl100k_base().unwrap();
     let text = format!("{}a{}", "_".repeat(1022), ".y".repeat(2_000));
-    let splitter = TextSplitter::new(
-        ChunkConfig::new(20)
-            .with_sizer(&tokenizer)
-            .with_trim(false),
-    );
+    let splitter = TextSplitter::new(ChunkConfig::new(20).with_sizer(&tokenizer).with_trim(false));
 
     let chunks = splitter.chunk_indices(&text).collect::<Vec<_>>();
 
@@ -118,11 +114,7 @@ fn a_fitting_prefix_never_lets_a_longer_section_exceed_a_monotone_capacity() {
     }
 
     let text = "A.B.C.D.".repeat(2_000);
-    let splitter = TextSplitter::new(
-        ChunkConfig::new(1)
-            .with_sizer(PerKilobyte)
-            .with_trim(false),
-    );
+    let splitter = TextSplitter::new(ChunkConfig::new(1).with_sizer(PerKilobyte).with_trim(false));
 
     let chunks = splitter.chunk_indices(&text).collect::<Vec<_>>();
 
@@ -155,4 +147,30 @@ fn the_window_grows_when_a_chunk_spans_more_bytes_than_it() {
 
     assert_eq!(chunks.len(), 8);
     assert!(chunks.iter().all(|(_, chunk)| chunk.len() == 5_000));
+}
+
+/// A ranged capacity sizes the whole first section, because a sizer can count
+/// the section as smaller than its prefixes.
+#[test]
+fn a_ranged_capacity_keeps_a_section_that_fits_only_as_a_whole() {
+    struct SmallAsAWhole(usize);
+
+    impl ChunkSizer for SmallAsAWhole {
+        fn size(&self, chunk: &str) -> usize {
+            if chunk.len() == self.0 {
+                1
+            } else {
+                chunk.len()
+            }
+        }
+    }
+
+    let text = "é".repeat(2_000);
+    let splitter = TextSplitter::new(
+        ChunkConfig::new(1..=10)
+            .with_sizer(SmallAsAWhole(text.len()))
+            .with_trim(false),
+    );
+
+    assert_eq!(splitter.chunks(&text).collect::<Vec<_>>(), [text.as_str()]);
 }
