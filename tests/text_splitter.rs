@@ -425,3 +425,55 @@ fn overlapping_chunks_inside_one_ascii_word() {
         [0, 750, 1500, 2250, 3000, 3750].map(|i| (i, &text[i..(i + 1_000).min(text.len())]))
     );
 }
+
+/// Counts the bytes that it sizes.
+struct SizedBytes(std::cell::Cell<usize>);
+
+impl ChunkSizer for &SizedBytes {
+    fn size(&self, chunk: &str) -> usize {
+        self.0.set(self.0.get() + chunk.len());
+        chunk.chars().count()
+    }
+}
+
+#[test]
+fn long_lowest_level_section_is_not_sized_whole_for_every_chunk() {
+    // The only semantic boundary is far ahead, so the lowest level has one long
+    // section. The accents put the probe steps inside characters.
+    let text = format!("{}\nend", "https://example.com/é 2026-01-01 ".repeat(8_000));
+    let sized = SizedBytes(std::cell::Cell::new(0));
+    let splitter = TextSplitter::new(ChunkConfig::new(1_000).with_sizer(&sized));
+
+    let chunks = splitter.chunks(&text).collect::<Vec<_>>();
+
+    assert!(chunks.len() > 200);
+    assert!(chunks.iter().all(|chunk| chunk.chars().count() <= 1_000));
+    // Without a probe this is more than 100 times the text.
+    assert!(sized.0.get() < 30 * text.len());
+}
+
+#[test]
+fn ranged_capacity_sizes_the_whole_lowest_level_section() {
+    // The section fits only as a whole, and its prefixes do not.
+    struct SmallAsAWhole(usize);
+
+    impl ChunkSizer for SmallAsAWhole {
+        fn size(&self, chunk: &str) -> usize {
+            if chunk.len() == self.0 {
+                1
+            } else {
+                chunk.len()
+            }
+        }
+    }
+
+    let section = "x ".repeat(200);
+    let text = format!("{section}\nend");
+    let splitter = TextSplitter::new(
+        ChunkConfig::new(1..=10)
+            .with_sizer(SmallAsAWhole(section.len()))
+            .with_trim(false),
+    );
+
+    assert_eq!(splitter.chunks(&text).next(), Some(section.as_str()));
+}

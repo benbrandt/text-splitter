@@ -155,3 +155,51 @@ fn long_ascii_word_after_a_heading() {
         ]
     );
 }
+
+#[cfg(all(feature = "markdown", feature = "tiktoken-rs"))]
+#[test]
+fn a_longer_section_can_still_fit_the_token_budget() {
+    // With cl100k_base, extending a run of colons can merge tokens.
+    let text = format!("the{} ::::::::`q`", " a".repeat(598));
+    let splitter = MarkdownSplitter::new(
+        ChunkConfig::new(300).with_sizer(tiktoken_rs::cl100k_base().unwrap()),
+    );
+    let ranges = splitter
+        .chunk_indices(&text)
+        .map(|(start, chunk)| start..start + chunk.len())
+        .collect::<Vec<_>>();
+    assert_eq!(ranges, [0..601, 602..1208, 1208..1211]);
+}
+
+#[cfg(feature = "markdown")]
+#[test]
+fn distant_inline_item_does_not_size_the_whole_gap_for_every_chunk() {
+    use std::cell::Cell;
+    use text_splitter::ChunkSizer;
+
+    struct SizedBytes(Cell<usize>);
+
+    impl ChunkSizer for &SizedBytes {
+        fn size(&self, chunk: &str) -> usize {
+            self.0.set(self.0.get() + chunk.len());
+            chunk.chars().count()
+        }
+    }
+
+    // A flattened sitemap. Smart punctuation makes the late `--` an inline item,
+    // so the text before it is one long section at the lowest level.
+    let entry = "https://example.com/path/to/page 2026-01-01T00:00:00+02:00   ";
+    let text = format!(
+        "{}https://example.com/lynk--co {}",
+        entry.repeat(4_000),
+        entry.repeat(100)
+    );
+    let sized = SizedBytes(Cell::new(0));
+    let splitter = MarkdownSplitter::new(ChunkConfig::new(1_000).with_sizer(&sized));
+
+    let chunks = splitter.chunks(&text).collect::<Vec<_>>();
+
+    assert!(chunks.len() > 200);
+    assert!(chunks.iter().all(|chunk| chunk.chars().count() <= 1_000));
+    assert!(sized.0.get() < 30 * text.len());
+}
