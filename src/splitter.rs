@@ -79,12 +79,12 @@ where
     where
         Sizer: 'splitter,
     {
-        TextChunksWithCharIndices::<Sizer, Self::Level>::new(
-            self.chunk_config(),
+        TextChunksWithCharIndices {
             text,
-            self.parse(text),
-            Self::TRIM,
-        )
+            text_chunks: self.try_chunk_indices(text),
+            byte_offset: 0,
+            char_offset: 0,
+        }
     }
 
     /// Generate a list of chunks from a given text.
@@ -737,50 +737,22 @@ pub struct ChunkCharIndex<'text> {
 
 /// Returns chunks of text with their byte and character offsets as an iterator.
 #[derive(Debug)]
-struct TextChunksWithCharIndices<'text, 'sizer, Sizer, Level>
-where
-    Sizer: TryChunkSizer,
-    Level: SemanticLevel,
-{
+struct TextChunksWithCharIndices<'text, Chunks> {
     /// The text being chunked.
     text: &'text str,
     /// The main iterator over chunks of text.
-    text_chunks: TextChunks<'text, 'sizer, Sizer, Level>,
+    text_chunks: Chunks,
     /// The byte offset of the previous chunk within the original text.
     byte_offset: usize,
     /// The character offset of the previous chunk within the original text.
     char_offset: usize,
 }
 
-impl<'sizer, 'text: 'sizer, Sizer, Level> TextChunksWithCharIndices<'text, 'sizer, Sizer, Level>
+impl<'text, Chunks, Error> Iterator for TextChunksWithCharIndices<'text, Chunks>
 where
-    Sizer: TryChunkSizer,
-    Level: SemanticLevel,
+    Chunks: Iterator<Item = Result<(usize, &'text str), Error>>,
 {
-    /// Generate new [`TextChunksWithCharIndices`] iterator for a given text.
-    /// Starts with an offset of 0
-    fn new(
-        chunk_config: &'sizer ChunkConfig<Sizer>,
-        text: &'text str,
-        offsets: Vec<(Level, Range<usize>)>,
-        trim: Trim,
-    ) -> Self {
-        Self {
-            text,
-            text_chunks: TextChunks::new(chunk_config, text, offsets, trim),
-            byte_offset: 0,
-            char_offset: 0,
-        }
-    }
-}
-
-impl<'sizer, 'text: 'sizer, Sizer, Level> Iterator
-    for TextChunksWithCharIndices<'text, 'sizer, Sizer, Level>
-where
-    Sizer: TryChunkSizer,
-    Level: SemanticLevel,
-{
-    type Item = Result<ChunkCharIndex<'text>, Sizer::Error>;
+    type Item = Result<ChunkCharIndex<'text>, Error>;
 
     fn next(&mut self) -> Option<Self::Item> {
         self.text_chunks.next().map(|result| {

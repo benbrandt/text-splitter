@@ -155,3 +155,89 @@ fn long_ascii_word_after_a_heading() {
         ]
     );
 }
+
+#[cfg(feature = "markdown")]
+#[test]
+fn skip_base64_images_preserves_source_offsets() {
+    let text = format!(
+        "Café\n\n![図](data:image/png;base64,{})\n\n終",
+        "QUJD".repeat(51_200)
+    );
+    let splitter = MarkdownSplitter::new(512).with_skip_base64_images(true);
+    let chunks = splitter.chunk_indices(&text).collect::<Vec<_>>();
+    assert_eq!(chunks.len(), 2);
+    let end = text.find('終').unwrap();
+    assert_eq!(chunks, [(0, "Café"), (end, "終")]);
+    let last = splitter.chunk_char_indices(&text).last().unwrap();
+    assert_eq!(last.byte_offset, end);
+    assert_eq!(last.char_offset, text[..end].chars().count());
+    assert_eq!(last.chunk, "終");
+}
+
+#[cfg(feature = "markdown")]
+#[test]
+fn skip_base64_images_only_skips_inline_image_syntax() {
+    let keep = concat!(
+        "![file](image.png) [link](data:image/png;base64,QUJD)\n",
+        "![text](data:text/plain;base64,QUJD) ![svg](data:image/svg+xml,%3Csvg%3E)\n",
+        "![missing subtype](data:image/;base64,QUJD) ![param](data:image/png;base64=yes,QUJD)\n",
+        "`![code](data:image/png;base64,QUJD)`\n\n",
+        "```md\n![code](data:image/png;base64,QUJD)\n```\n\n",
+        "![reference][id]\n\n[id]: data:image/png;base64,QUJD\n\n",
+    );
+    let image = "![alt](<DATA:IMAGE/svg+xml;charset=utf-8;BASE64,QUJD> \"title\")";
+    let text = format!("{image}{keep}{image}{image}end");
+    let splitter = MarkdownSplitter::new(ChunkConfig::new(512).with_trim(false));
+    assert_eq!(splitter.chunks(&text).collect::<String>(), text);
+    let splitter = splitter.with_skip_base64_images(true);
+    assert_eq!(splitter.chunks(&text).collect::<Vec<_>>(), [keep, "end"]);
+    assert_eq!(splitter.chunks(image).next(), None);
+    let nested = format!("![outer {image}](data:image/png;base64,QUJD)end");
+    assert_eq!(splitter.chunks(&nested).collect::<Vec<_>>(), ["end"]);
+}
+
+#[cfg(feature = "markdown")]
+#[test]
+fn skip_base64_images_breaks_overlap_at_the_image() {
+    let text = "abcdef![x](data:image/png;base64,QUJD)ghijkl";
+    let splitter = MarkdownSplitter::new(ChunkConfig::new(4).with_overlap(2).unwrap())
+        .with_skip_base64_images(true);
+    let after = text.find("ghijkl").unwrap();
+    assert_eq!(
+        splitter.chunk_indices(text).collect::<Vec<_>>(),
+        [
+            (0, "abcd"),
+            (2, "cdef"),
+            (after, "ghij"),
+            (after + 2, "ijkl")
+        ]
+    );
+}
+
+#[cfg(feature = "markdown")]
+#[test]
+fn skip_base64_images_keeps_payload_out_of_the_sizer_and_stops_on_error() {
+    struct CheckedSizer;
+    impl text_splitter::TryChunkSizer for CheckedSizer {
+        type Error = ();
+
+        fn try_size(&self, chunk: &str) -> Result<usize, Self::Error> {
+            assert!(!chunk.contains("QUJD"));
+            assert!(!chunk.contains("later"));
+            if chunk.contains('!') {
+                Err(())
+            } else {
+                Ok(chunk.chars().count())
+            }
+        }
+    }
+
+    let image = "![](data:image/png;base64,QUJD)";
+    let text = format!("ok{image}!{image}later");
+    let splitter = MarkdownSplitter::new(ChunkConfig::new(64).with_sizer(CheckedSizer))
+        .with_skip_base64_images(true);
+    let mut chunks = splitter.try_chunks(&text);
+    assert_eq!(chunks.next(), Some(Ok("ok")));
+    assert_eq!(chunks.next(), Some(Err(())));
+    assert_eq!(chunks.next(), None);
+}
