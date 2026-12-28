@@ -119,6 +119,10 @@ impl<Sizer: ChunkSizer> CodeSplitter<Sizer> {
     ///
     /// See [`CodeSplitter::chunks`] for more information.
     ///
+    /// With [`ChunkConfig::with_overlap`] and trimming enabled, offsets can go backwards: a chunk may
+    /// start before the previous one. Leading whitespace is kept for chunks that span multiple lines,
+    /// to preserve indentation, but removed from chunks on a single line.
+    ///
     /// ```
     /// use text_splitter::{ChunkCharIndex, CodeSplitter};
     ///
